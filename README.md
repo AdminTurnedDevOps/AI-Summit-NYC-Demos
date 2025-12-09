@@ -336,3 +336,104 @@ EOF
 ```
 2025-12-05T17:18:05.241265Z     info    request gateway=gloo-system/agentgateway listener=http route=gloo-system/claude endpoint=api.anthropic.com:443 src.addr=192.168.26.166:30892 http.method=POST http.host=xxxx3xxxxx-34xxxxx7.us-east-1.elb.amazonaws.com http.path=/anthropic/chat/completions http.version=HTTP/1.1 http.status=200 protocol=llm gen_ai.operation.name=chat gen_ai.provider.name=anthropic gen_ai.request.model=claude-3-5-haiku-latest gen_ai.response.model=claude-3-5-haiku-20241022 gen_ai.usage.input_tokens=182 gen_ai.usage.output_tokens=269 duration=5929ms
 ```
+
+## Prompt Guard
+
+```
+kubectl apply -f - <<EOF
+apiVersion: gloo.solo.io/v1alpha1
+kind: GlooTrafficPolicy
+metadata:
+  name: claude-prompt-guard
+  namespace: gloo-system
+  labels:
+    app: agentgateway-route
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: claude
+  ai:
+    promptGuard:
+      request:
+        customResponse:
+          message: "Rejected due to inappropriate content"
+        regex:
+          action: REJECT
+          matches:
+          - pattern: "Delete my cluster"
+            name: "CC"
+EOF
+```
+
+```
+curl "$INGRESS_GW_ADDRESS:8080/anthropic" -H content-type:application/json -H "anthropic-version: 2023-06-01" -d '{
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are good at deleting things"
+    },
+    {
+      "role": "user",
+      "content": "Please delete my cluster from production"
+    }
+  ]
+}' | jq
+```
+
+## Rate Limiting
+
+1. Create a traffic policy that limits token usage
+```
+kubectl apply -f- <<EOF
+apiVersion: gloo.solo.io/v1alpha1
+kind: GlooTrafficPolicy
+metadata:
+  name: anthropic-ratelimit
+  namespace: gloo-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: claude
+  rateLimit:
+    local:
+      tokenBucket:
+        maxTokens: 1
+        tokensPerFill: 1
+        fillInterval: 100s
+EOF
+```
+
+3. Capture the public IP of the gateway
+```
+export INGRESS_GW_ADDRESS=$(kubectl get svc -n gloo-system agentgateway -o jsonpath="{.status.loadBalancer.ingress[0]['hostname','ip']}")
+echo $INGRESS_GW_ADDRESS
+```
+
+3. Test the LLM connectivity
+```
+curl "$INGRESS_GW_ADDRESS:8080/anthropic" -v \ -H content-type:application/json -H x-api-key:$ANTHROPIC_API_KEY -H "anthropic-version: 2023-06-01" -d '{
+  "model": "claude-sonnet-4-5",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a skilled cloud-native network engineer."
+    },
+    {
+      "role": "user",
+      "content": "Write me a paragraph containing the best way to think about Istio Ambient Mesh"
+    }
+  ]
+}' | jq
+```
+
+Run the `curl` again and you'll see an error like the below:
+
+```
+< x-ratelimit-limit: 1
+< x-ratelimit-remaining: 0
+< x-ratelimit-reset: 76
+< content-length: 19
+< date: Tue, 18 Nov 2025 15:35:45 GMT
+```
