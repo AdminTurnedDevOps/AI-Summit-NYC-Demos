@@ -197,6 +197,22 @@ kubectl describe agent github-mcp-agent -n kagent
 
 ## Route Agent Traffic Through Agentgateway
 
+prereq: Ensure you have an Anthropic Secret in the `gloo-system` namespace
+```
+kubectl apply -f- <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: anthropic-secret
+  namespace: gloo-system
+  labels:
+    app: agentgateway
+type: Opaque
+stringData:
+  Authorization: $ANTHROPIC_API_KEY
+EOF
+```
+
 1. Create the Gateway
 ```
 kubectl apply -f- <<EOF
@@ -221,7 +237,7 @@ EOF
 
 2. Retrieve ALB public IP
 ```
-export INGRESS_GW_ADDRESS=$(kubectl get svc -n gloo-system agentgateway-routing -o jsonpath="{.status.loadBalancer.ingress[0]['hostname','ip']}")
+export INGRESS_GW_ADDRESS=$(kubectl get svc -n gloo-system agentgateway-route -o jsonpath="{.status.loadBalancer.ingress[0]['hostname','ip']}")
 echo $INGRESS_GW_ADDRESS
 ```
 
@@ -337,8 +353,25 @@ EOF
 2025-12-05T17:18:05.241265Z     info    request gateway=gloo-system/agentgateway listener=http route=gloo-system/claude endpoint=api.anthropic.com:443 src.addr=192.168.26.166:30892 http.method=POST http.host=xxxx3xxxxx-34xxxxx7.us-east-1.elb.amazonaws.com http.path=/anthropic/chat/completions http.version=HTTP/1.1 http.status=200 protocol=llm gen_ai.operation.name=chat gen_ai.provider.name=anthropic gen_ai.request.model=claude-3-5-haiku-latest gen_ai.response.model=claude-3-5-haiku-20241022 gen_ai.usage.input_tokens=182 gen_ai.usage.output_tokens=269 duration=5929ms
 ```
 
+You can also test via a `curl` on your local terminal
+```
+curl "$INGRESS_GW_ADDRESS:8080/anthropic" -H content-type:application/json -H "anthropic-version: 2023-06-01" -d '{
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a skilled cloud-native network engineer."
+    },
+    {
+      "role": "user",
+      "content": "Write me a paragraph containing the best way to think about Istio Ambient Mesh"
+    }
+  ]
+}' | jq
+```
+
 ## Prompt Guard
 
+1. Create a traffic policy prompt guard that doesn't allow a specific prompt to occur (like deleting a kubernetes cluster)
 ```
 kubectl apply -f - <<EOF
 apiVersion: gloo.solo.io/v1alpha1
@@ -347,7 +380,7 @@ metadata:
   name: claude-prompt-guard
   namespace: gloo-system
   labels:
-    app: agentgateway-route
+    app: agentgateway
 spec:
   targetRefs:
   - group: gateway.networking.k8s.io
@@ -366,6 +399,7 @@ spec:
 EOF
 ```
 
+2. Test the prompt
 ```
 curl "$INGRESS_GW_ADDRESS:8080/anthropic" -H content-type:application/json -H "anthropic-version: 2023-06-01" -d '{
   "messages": [
@@ -413,8 +447,7 @@ echo $INGRESS_GW_ADDRESS
 
 3. Test the LLM connectivity
 ```
-curl "$INGRESS_GW_ADDRESS:8080/anthropic" -v \ -H content-type:application/json -H x-api-key:$ANTHROPIC_API_KEY -H "anthropic-version: 2023-06-01" -d '{
-  "model": "claude-sonnet-4-5",
+curl "$INGRESS_GW_ADDRESS:8080/anthropic" -v \ -H content-type:application/json -H "anthropic-version: 2023-06-01" -d '{
   "messages": [
     {
       "role": "system",
@@ -437,3 +470,41 @@ Run the `curl` again and you'll see an error like the below:
 < content-length: 19
 < date: Tue, 18 Nov 2025 15:35:45 GMT
 ```
+
+## Agentic Observability
+
+1. Deploy a Pod Monitor
+
+The `PodMonitor` selector matches `gateway.networking.k8s.io/gateway-class-name: agentgateway`, which will match any Gateway that uses the agentgateway GatewayClass
+```
+kubectl apply -f - <<EOF
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: agentgateway
+  namespace: monitoring
+  labels:
+    app: agentgateway
+    release: kube-prometheus
+spec:
+  selector:
+    matchLabels:
+      gateway.networking.k8s.io/gateway-class-name: agentgateway-enterprise
+  podMetricsEndpoints:
+  - port: metrics
+    path: /metrics
+    interval: 30s
+    scrapeTimeout: 10s
+EOF
+```
+
+2. Check the dashboard for metrics
+
+```
+kubectl --namespace monitoring port-forward svc/kube-prometheus-grafana 3000:80
+```
+
+To log into the Grafana UI:
+
+1. Username: admin
+2. Password: `kubectl get secret kube-prometheus-grafana -n monitoring -o jsonpath='{.data.admin-password}' | base64 --decode`
